@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# VoiceCode auditor: Java 21 LTS + Spring Boot. The React console is prebuilt and
+# committed under src/main/resources/static, so the image never needs Node.
+
+# Base images are pinned by digest (multi-arch: linux/amd64 + arm64), so every
+# build uses the exact toolchain it was tested with: Maven 3.9.16 on Temurin JDK
+# 21.0.12 to build, Temurin JRE 21.0.13 on Alpine 3.24 to run.
+
+# Stage 1: build the JAR, run the JUnit suite (tests/), and train the Tier-2 model once.
+# The cache mount keeps downloaded Maven artifacts between builds, so a rebuild
+# (or a retry after a dropped download) does not fetch everything again.
+FROM maven:3.9-eclipse-temurin-21@sha256:99e61abcff91a9b1333463bd8451fb18495d6eba9250ac66a338b518f8278320 AS build
+WORKDIR /build
+COPY pom.xml ./
+COPY src ./src
+COPY tests ./tests
+COPY config ./config
+COPY data ./data
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -q package \
+ && java -jar target/voicecode-auditor-0.1.0.jar train
+
+# Stage 2: minimal JRE runtime, non-root.
+FROM eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70
+WORKDIR /app
+RUN apk add --no-cache curl \
+ && addgroup -S voicecode && adduser -S voicecode -G voicecode
+COPY --from=build /build/target/voicecode-auditor-0.1.0.jar /app/app.jar
+COPY --from=build /build/artifacts ./artifacts
+COPY config ./config
+COPY data ./data
+# The committed benchmark report, so the console's Benchmark page has numbers before any run.
+COPY reports ./reports
+RUN chown -R voicecode:voicecode /app
+USER voicecode
+
+ENV HOST=0.0.0.0 PORT=8000 JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
+
+ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+# `serve` runs the API + console. `all` runs the benchmark and exits on the invariant gates.
+CMD ["serve"]
